@@ -50,7 +50,7 @@ export default async function handler(req, res) {
     return res.status(401).json({ success: false, error: 'Unauthorized' })
   }
 
-  const { type, messages, maxTokens, imageBase64, mimeType, prompt, licenseCode, deviceId, temperature } = req.body || {}
+  const { type, messages, maxTokens, imageBase64, mimeType, prompt, licenseCode, deviceId, temperature, reasoningEffort } = req.body || {}
 
   try {
     if (type === 'text' || type === 'health') {
@@ -62,7 +62,10 @@ export default async function handler(req, res) {
           ? [{ role: 'user', content: '你好，请回复 OK' }]
           : messages,
         maxTokens: type === 'health' ? 5 : maxTokens,
-        temperature: type === 'health' ? undefined : temperature
+        temperature: type === 'health' ? undefined : temperature,
+        // 思考模式：只有文字请求、并且客户端明确传了强度（low / medium / high）才会开启；
+        // 没传就保持关闭，这样还没升级的旧版客户端不受影响
+        reasoningEffort: type === 'health' ? undefined : reasoningEffort
       })
       if (type === 'text' && result.success) {
         await logUsage({ licenseCode, deviceId, callType: 'text', usage: result.usage })
@@ -104,17 +107,23 @@ export default async function handler(req, res) {
   }
 }
 
-async function callArk({ apiKey, modelId, endpoint, messages, maxTokens, temperature }) {
+async function callArk({ apiKey, modelId, endpoint, messages, maxTokens, temperature, reasoningEffort }) {
   if (!apiKey || !modelId) {
     return { success: false, error: '服务端未配置 API Key 或模型 ID（请检查 Vercel 环境变量）' }
   }
   const url = endpoint.replace(/\/+$/, '') + '/chat/completions'
+  // 思考模式开关：传了 low / medium / high 才开启，否则关闭。
+  // 注意：DeepSeek V4.1 Flash 里 medium 实际会按 high 处理，想要较轻的思考请用 low。
+  const effort = ['low', 'medium', 'high'].includes(reasoningEffort) ? reasoningEffort : null
+  // 开启思考后，思考过程也会占用输出长度，所以多留一些余量，避免正式回答被截断
+  const THINKING_HEADROOM = 6000
   const reqBody = {
     model: modelId,
     messages,
-    max_tokens: maxTokens || 500,
-    thinking: { type: 'disabled' }
+    max_tokens: (maxTokens || 500) + (effort ? THINKING_HEADROOM : 0),
+    thinking: { type: effort ? 'enabled' : 'disabled' }
   }
+  if (effort) reqBody.reasoning_effort = effort
   if (typeof temperature === 'number') reqBody.temperature = temperature
   let resp
   try {

@@ -1409,10 +1409,17 @@ function logAICall(line) {
 }
 
 // ── AI 调用（火山引擎）──
+// 文字类 AI 请求的思考强度：low / medium / high。想关闭思考就改成 null。
+// 注意：DeepSeek V4.1 Flash 里 medium 实际会按 high 处理，想要较轻的思考请用 low。
+const NW_THINKING_EFFORT = 'low'
+
 function callVolcanoAI(apiKey, modelId, endpoint, messages, maxTokens, _isRetry, temperature) {
   // apiKey/modelId/endpoint 参数保留只是为了不用改调用这个函数的几十处代码，
   // 实际已经不再使用——AI 请求现在统一发给 Vercel 中转服务，Key 由中转服务端保管。
-  const timeoutMs = 120000
+  // 开启思考后，AI 要先"想"再回答，整个过程中不会返回任何数据，所以等待时间比以前长很多。
+  // Vercel 中转服务单次最长可运行 300 秒，客户端总超时必须比它短一点。
+  const timeoutMs = 290000
+  const stallMs = 200000
   const callId = Math.random().toString(36).slice(2, 8)
   const promptLen = JSON.stringify(messages).length
   const t0 = Date.now()
@@ -1424,6 +1431,7 @@ function callVolcanoAI(apiKey, modelId, endpoint, messages, maxTokens, _isRetry,
       messages,
       maxTokens: maxTokens || 500,
       temperature,
+      reasoningEffort: NW_THINKING_EFFORT,
       deviceId: getDeviceId(),
       licenseCode: licenseInfo.activated ? licenseInfo.code : null
     })
@@ -1436,12 +1444,12 @@ function callVolcanoAI(apiKey, modelId, endpoint, messages, maxTokens, _isRetry,
     let stalled = false
     const stallTimer = setTimeout(() => {
       stalled = true
-      logAICall(`[${callId}] 45秒无响应，主动断开 elapsed=${Date.now()-t0}ms`)
+      logAICall(`[${callId}] ${stallMs / 1000}秒无响应，主动断开 elapsed=${Date.now()-t0}ms`)
       req.abort()
       // Electron 的 net 请求 abort() 之后不一定会触发 error 事件，不能只等它自己报错，
       // 这里直接把 promise 结束掉，避免像之前那样一路挂到120秒外层超时才失败
       reject(new Error('STALLED_NO_RESPONSE'))
-    }, 45000)
+    }, stallMs)
 
     req.on('response', res => {
       clearTimeout(stallTimer)
@@ -1477,13 +1485,13 @@ function callVolcanoAI(apiKey, modelId, endpoint, messages, maxTokens, _isRetry,
     req.end()
   })
   const timeout = new Promise((_, reject) =>
-    setTimeout(() => reject(new Error('AI 请求超时（120秒），可能是网络不稳定或中转服务响应较慢，请稍后重试')), timeoutMs)
+    setTimeout(() => reject(new Error('AI 请求超时（290秒），可能是网络不稳定或中转服务响应较慢，请稍后重试')), timeoutMs)
   )
   return Promise.race([apiCall, timeout]).then(result => {
     logAICall(`[${callId}] 成功 elapsed=${Date.now()-t0}ms`)
     return result
   }).catch(err => {
-    // 连接卡住（45秒内无任何响应）大多是偶发的网络抖动，自动重试一次；
+    // 连接卡住（200秒内无任何响应）大多是偶发的网络抖动，自动重试一次；
     // 重试仍失败或其他类型的错误（认证失败、格式错误等）不会重试，直接把原始错误抛出去
     if (err && err.message === 'STALLED_NO_RESPONSE' && !_isRetry) {
       logAICall(`[${callId}] 判定卡住，准备自动重试`)
@@ -1491,7 +1499,7 @@ function callVolcanoAI(apiKey, modelId, endpoint, messages, maxTokens, _isRetry,
     }
     if (err && err.message === 'STALLED_NO_RESPONSE') {
       logAICall(`[${callId}] 重试后仍卡住，放弃`)
-      throw new Error('AI 请求已重试一次仍无响应（45秒内没有收到任何数据），建议更换网络环境后再试')
+      throw new Error('AI 请求已重试一次仍无响应（200秒内没有收到任何数据），建议更换网络环境后再试')
     }
     logAICall(`[${callId}] 失败 elapsed=${Date.now()-t0}ms error=${err && err.message}`)
     throw err
